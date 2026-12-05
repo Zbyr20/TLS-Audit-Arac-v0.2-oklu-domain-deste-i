@@ -156,3 +156,175 @@ def test_main_single_domain_json_matches_v02_shape(tmp_path, fake_network):
 def test_main_reports_missing_file(tmp_path, capsys):
     assert tls_audit.main(["-f", str(tmp_path / "yok.txt")]) == 1
     assert "okunamadı" in capsys.readouterr().out
+
+
+# ── Hedef ayrıştırma: host:port, kullanıcı bilgisi, IPv6 ─────────
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("example.com:8443", "example.com:8443"),
+        ("https://Example.com:8443/panel?x=1", "example.com:8443"),
+        ("example.com:443", "example.com"),
+        ("https://example.com:443/", "example.com"),
+        ("example.com?x=1", "example.com"),
+        ("example.com#bolum", "example.com"),
+        ("user@example.com", "example.com"),
+        ("https://ali:parola@example.com:8443/", "example.com:8443"),
+        ("[::1]:8443", "[::1]:8443"),
+        ("[2001:DB8::1]", "[2001:db8::1]"),
+        ("2001:db8::1", "[2001:db8::1]"),
+    ],
+)
+def test_normalize_domain_targets(raw, expected):
+    assert tls_audit.normalize_domain(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["example.com:", "example.com:0", "example.com:65536", "example.com:https",
+     ":8443", "[::1", "[::1]8443", "[]:443"],
+)
+def test_normalize_domain_rejects_bad_targets(raw):
+    with pytest.raises(ValueError):
+        tls_audit.normalize_domain(raw)
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("example.com", ("example.com", 443)),
+        ("example.com:8443", ("example.com", 8443)),
+        ("[::1]:8443", ("::1", 8443)),
+        ("[::1]", ("::1", 443)),
+    ],
+)
+def test_split_target(target, expected):
+    assert tls_audit.split_target(target) == expected
+
+
+def test_scan_domain_passes_port_to_both_checks(monkeypatch):
+    """Eski hata: 'example.com:8443' olduğu gibi DNS'e gidiyor → 'DNS çözümlenemedi'."""
+    seen = {}
+
+    def fake_tls(domain, port=443):
+        seen["tls"] = (domain, port)
+        r = make_result(domain)
+        r["port"] = port
+        return r
+
+    def fake_headers(domain, port=443):
+        seen["headers"] = (domain, port)
+        return {"headers": {}, "warnings": [], "final_url": None,
+                "http_status": 200, "error": None}
+
+    monkeypatch.setattr(tls_audit, "check_tls", fake_tls)
+    monkeypatch.setattr(tls_audit, "check_headers", fake_headers)
+
+    result = tls_audit.scan_domain("example.com:8443")
+    assert seen == {"tls": ("example.com", 8443), "headers": ("example.com", 8443)}
+    assert result["domain"] == "example.com"
+    assert result["port"] == 8443
+    assert tls_audit.target_label(result) == "example.com:8443"
+
+
+def test_check_headers_builds_url_with_port_and_ipv6(monkeypatch):
+    requests = pytest.importorskip("requests")
+    urls = []
+
+    class FakeResp:
+        url = "https://x/"
+        status_code = 200
+        headers = requests.structures.CaseInsensitiveDict()
+
+    def fake_get(url, **kwargs):
+        urls.append(url)
+        return FakeResp()
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    tls_audit.check_headers("example.com")
+    tls_audit.check_headers("example.com", 8443)
+    tls_audit.check_headers("::1", 8443)
+    assert urls == ["https://example.com/", "https://example.com:8443/", "https://[::1]:8443/"]
+
+
+def test_main_same_host_different_ports_are_separate_rows(tmp_path, fake_network, capsys):
+    out = tmp_path / "r.json"
+    assert tls_audit.main(["-d", "a.com", "a.com:443", "a.com:8443", "-j", str(out)]) == 0
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert [(r["domain"], r["port"]) for r in report["results"]] == [("a.com", 443), ("a.com", 8443)]
+    assert "a.com:8443" in capsys.readouterr().out
+
+
+def test_main_reports_bad_port_with_file_line(tmp_path, capsys):
+    f = tmp_path / "list.txt"
+    f.write_text("a.com\nb.com:99999\n", encoding="utf-8")
+    assert tls_audit.main(["-f", str(f)]) == 1
+    out = capsys.readouterr().out
+    assert "satır 2" in out and "99999" in out
+
+
+# ── Kalan gün = 0 ────────────────────────────────────────────────
+def full_result(days):
+    r = make_result("a.com", days=days)
+    r.update({"port": 443, "cipher_suite": "X", "cipher_bits": 256,
+              "certificate": {"not_after": "Dec  6 00:00:00 2026 GMT"}, "headers": {}})
+    return r
+
+
+def test_print_report_zero_days_is_not_expired(capsys):
+    """timedelta.days aşağı yuvarlar: 5 saat kalan sertifika 0 gün → 'SÜRESİ DOLMUŞ' yazmamalı."""
+    tls_audit.print_report(full_result(0))
+    out = capsys.readouterr().out
+    assert "DOLMUŞ" not in out
+    assert "24 saatten az" in out
+
+
+def test_print_report_negative_days_is_expired(capsys):
+    tls_audit.print_report(full_result(-3))
+    assert "SÜRESİ DOLMUŞ (3 gün önce)" in capsys.readouterr().out
+
+
+# ── Çıktı: renk ve kodlama ───────────────────────────────────────
+import io  # noqa: E402
+
+
+class FakeStream(io.TextIOWrapper):
+    def __init__(self, tty, encoding="cp1254"):
+        super().__init__(io.BytesIO(), encoding=encoding)
+        self._tty = tty
+
+    def isatty(self):
+        return self._tty
+
+
+def test_configure_output_redirected_cp1254_switches_to_utf8(monkeypatch):
+    """Eski hata: Windows'ta '> rapor.txt' → cp1254 → '⏳' UnicodeEncodeError."""
+    s = FakeStream(tty=False)
+    monkeypatch.setattr(tls_audit, "USE_COLOR", True)
+    assert tls_audit.configure_output(s) is False
+    s.write("⏳ ✓ ⚠ ✗ çğışöü")  # çökmemeli
+    s.flush()
+    assert s.buffer.getvalue().decode("utf-8") == "⏳ ✓ ⚠ ✗ çğışöü"
+
+
+def test_configure_output_tty_never_crashes_and_keeps_color(monkeypatch):
+    monkeypatch.setattr(tls_audit, "USE_COLOR", False)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    s = FakeStream(tty=True)
+    assert tls_audit.configure_output(s) is True
+    s.write("⏳ ok")
+    s.flush()
+    assert s.buffer.getvalue() == b"? ok"
+    assert tls_audit.colored("x", tls_audit.Colors.RED) == "\033[91mx\033[0m"
+
+
+def test_configure_output_respects_no_color(monkeypatch):
+    monkeypatch.setattr(tls_audit, "USE_COLOR", True)
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert tls_audit.configure_output(FakeStream(tty=True)) is False
+    assert tls_audit.colored("x", tls_audit.Colors.RED) == "x"
+
+
+def test_main_redirected_output_has_no_ansi_codes(fake_network, capsys):
+    assert tls_audit.main(["-d", "a.com", "b.com"]) == 0
+    assert "\033[" not in capsys.readouterr().out
