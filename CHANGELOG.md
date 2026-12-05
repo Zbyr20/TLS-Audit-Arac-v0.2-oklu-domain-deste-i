@@ -1,5 +1,14 @@
 # Değişiklik Günlüğü
 
+## v0.3.1 — Hata düzeltmeleri
+
+- **`host:port` desteği:** `-d example.com:8443` önceden olduğu gibi DNS'e gidip yanıltıcı "DNS çözümlenemedi" hatası veriyordu. Artık port ayrıştırılıyor; TLS ve header taraması o porta yapılıyor. `:443` yazılırsa tekrar sayılmıyor, IPv6 için `[::1]:8443`. Geçersiz port (0, 65536, `abc`) taramadan önce net bir mesajla reddediliyor; dosyada satır numarası gösteriliyor.
+- **`?sorgu`, `#parça`, `kullanıcı@`** artık hedeften temizleniyor.
+- **Windows'ta çıktıyı dosyaya yönlendirmek çöküyordu:** `python tls_audit.py -d x > rapor.txt` → stdout cp1254 → `⏳` için `UnicodeEncodeError`, tarama hiç başlamıyordu. Yönlendirilmiş çıktı artık UTF-8; terminalde kodlanamayan karakter `?` olur ama program çökmez.
+- **Renk kodları dosyaya karışmıyor:** Terminal değilse veya `NO_COLOR` ayarlıysa ANSI renkleri kapalı.
+- **Kalan gün 0:** 24 saatten az kalan (henüz geçerli) sertifika "SÜRESİ DOLMUŞ (0 gün önce)" yazıyordu; artık "24 saatten az ⚠ bugün bitiyor!".
+- Testler 22 → 55.
+
 ## v0.3 — Çoklu domain desteği
 
 ```bash

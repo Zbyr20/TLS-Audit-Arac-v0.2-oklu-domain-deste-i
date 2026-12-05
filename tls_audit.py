@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-TLS Audit Tool v0.3
+TLS Audit Tool v0.3.1
 Bir veya birden fazla domain için TLS/HTTPS güvenlik denetimi yapar.
 
 Kontroller:
@@ -20,6 +20,8 @@ Kullanım:
   python3 tls_audit.py --domain example.com --json rapor.json
   python3 tls_audit.py -d example.com github.com google.com
   python3 tls_audit.py --file domains.txt --workers 10 --json rapor.json
+  python3 tls_audit.py -d example.com:8443          # 443 dışı port
+  python3 tls_audit.py -d example.com > rapor.txt   # dosyaya yönlendirme (renksiz, UTF-8)
 
 Çıkış kodu: tüm domainler taranabildiyse 0, en az birinde hata varsa 1.
 """
@@ -28,11 +30,12 @@ import ssl
 import socket
 import argparse
 import json
+import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
-__version__ = "0.3"
+__version__ = "0.3.1"
 
 # ── Renkli terminal çıktısı ──────────────────────────────────────
 # ANSI renk kodları — terminalde renkli tablo yazdırmak için kullanılır.
@@ -46,9 +49,51 @@ class Colors:
     RESET  = "\033[0m"    # Rengi sıfırla (normal yazıya dön)
 
 
+# Renkler yalnızca gerçek bir terminale yazarken açılır (bkz. configure_output).
+# Çıktı dosyaya / başka programa yönlendirilince ANSI kodları ("\033[92m")
+# metnin içine çöp karakter olarak karışır.
+USE_COLOR = True
+
+
 def colored(text, color):
-    """Metni verilen renkle sarar."""
+    """Metni verilen renkle sarar (renk kapalıysa olduğu gibi döndürür)."""
+    if not USE_COLOR:
+        return str(text)
     return f"{color}{text}{Colors.RESET}"
+
+
+def configure_output(stream=None):
+    """
+    Çıktı akışını hazırlar; renk kullanılıp kullanılmayacağını döndürür.
+
+    Windows'ta `python tls_audit.py -d x > rapor.txt` yapıldığında stdout
+    terminal değil dosyadır ve Python onu sistem kod sayfasıyla (Türkçe
+    Windows'ta cp1254) açar. cp1254'te ✓ ⚠ ⏳ ✗ karakterleri yoktur →
+    ilk print() UnicodeEncodeError ile çöker, tarama hiç başlamaz.
+    Çözüm: terminal değilse UTF-8'e geç; terminalse kodlanamayan
+    karakteri "?" yap ama asla çökme.
+
+    Renk: terminal değilse veya NO_COLOR ortam değişkeni varsa kapalı
+    (https://no-color.org).
+    """
+    global USE_COLOR
+    stream = stream if stream is not None else sys.stdout
+    try:
+        is_tty = stream.isatty()
+    except (AttributeError, ValueError):
+        is_tty = False
+
+    if hasattr(stream, "reconfigure"):
+        try:
+            if is_tty:
+                stream.reconfigure(errors="replace")
+            else:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass  # akış yeniden yapılandırılamıyorsa olduğu gibi kullan
+
+    USE_COLOR = is_tty and "NO_COLOR" not in os.environ
+    return USE_COLOR
 
 
 # ── TLS Bağlantısı ───────────────────────────────────────────────
@@ -186,7 +231,7 @@ def check_headers(domain, port=443):
 
     try:
         # 443 dışında bir port verilmişse URL'ye ekle
-        base = f"https://{domain}" if port == 443 else f"https://{domain}:{port}"
+        base = f"https://{format_target(domain, port)}"
         # GET + allow_redirects → yönlendirme yapan siteler için nihai başlıkları alırız.
         resp = requests.get(
             f"{base}/",
@@ -236,7 +281,7 @@ def print_report(result):
     """Sonuçları terminalde renkli tablo olarak yazdırır."""
     print()
     print(colored("=" * 60, Colors.CYAN))
-    print(colored(f"  TLS Audit Raporu — {result['domain']}", Colors.BOLD))
+    print(colored(f"  TLS Audit Raporu — {target_label(result)}", Colors.BOLD))
     print(colored("=" * 60, Colors.CYAN))
 
     # Hatalar varsa önce onları göster
@@ -281,6 +326,10 @@ def print_report(result):
             print(f"    Kalan Gün      : {colored(f'{days} gün', Colors.GREEN)}")
         elif days > 0:
             print(f"    Kalan Gün      : {colored(f'{days} gün ⚠ yakında bitiyor!', Colors.YELLOW)}")
+        elif days == 0:
+            # timedelta.days aşağı yuvarlar: 0 = "24 saatten az kaldı", henüz geçerli.
+            # Süresi gerçekten dolmuş sertifikada değer -1 veya daha küçüktür.
+            print(f"    Kalan Gün      : {colored('24 saatten az ⚠ bugün bitiyor!', Colors.RED)}")
         else:
             print(f"    Kalan Gün      : {colored(f'SÜRESİ DOLMUŞ ({abs(days)} gün önce)', Colors.RED)}")
 
@@ -332,11 +381,58 @@ def save_json(result, filepath):
 
 
 # ── Çoklu Domain (v0.3) ──────────────────────────────────────────
+DEFAULT_PORT = 443
+
+
+def split_target(target):
+    """
+    "host" / "host:port" / "[IPv6]:port" → (host, port).
+
+    rsplit(":") IPv6 adreslerini bozar ("::1" içinde zaten ":" var),
+    o yüzden IPv6 + port köşeli parantezle yazılmalıdır: [::1]:8443.
+    Geçersiz port → ValueError.
+    """
+    if target.startswith("["):
+        host, sep, rest = target[1:].partition("]")
+        if not sep or not host:
+            raise ValueError(f"kapanmayan köşeli parantez: {target!r}")
+        if not rest:
+            return host, DEFAULT_PORT
+        if not rest.startswith(":"):
+            raise ValueError(f"']' sonrası beklenmeyen karakter: {target!r}")
+        port_text = rest[1:]
+    elif target.count(":") == 1:
+        host, port_text = target.split(":")
+    else:
+        # ":" yok → yalnızca host. Birden fazla ":" → köşeli parantezsiz IPv6.
+        return target, DEFAULT_PORT
+
+    if not host:
+        raise ValueError(f"host boş: {target!r}")
+    if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
+        raise ValueError(f"geçersiz port {port_text!r} (1-65535 olmalı): {target!r}")
+    return host, int(port_text)
+
+
+def format_target(host, port=DEFAULT_PORT):
+    """(host, port) → kullanıcıya/URL'ye yazılacak hali; 443 yazılmaz."""
+    shown = f"[{host}]" if ":" in host else host
+    return shown if port == DEFAULT_PORT else f"{shown}:{port}"
+
+
+def target_label(result):
+    """Rapor ve özet tablo için 'example.com' ya da 'example.com:8443'."""
+    return format_target(result["domain"], result.get("port", DEFAULT_PORT))
+
+
 def normalize_domain(raw):
     """
-    Kullanıcının yazdığı değeri çıplak domain'e çevirir.
-    "https://Example.com/path" → "example.com"
-    Boş satır veya yorum (#) ise None döner.
+    Kullanıcının yazdığı değeri taranacak hedefe çevirir.
+    "https://Example.com/path"      → "example.com"
+    "https://example.com:8443/x?y"  → "example.com:8443"
+    "example.com:443"               → "example.com"   (varsayılan port yazılmaz)
+    "user@example.com"              → "example.com"   (kullanıcı bilgisi atılır)
+    Boş satır veya yorum (#) ise None döner; geçersiz port → ValueError.
     """
     value = raw.strip()
     if not value or value.startswith("#"):
@@ -344,9 +440,15 @@ def normalize_domain(raw):
     for prefix in ("https://", "http://"):
         if value.lower().startswith(prefix):
             value = value[len(prefix):]
-    # Yol (path) kısmını at: "example.com/login" → "example.com"
-    value = value.split("/", 1)[0]
-    return value.lower() or None
+    # Yol, sorgu ve parça kısmını at: "example.com/login?x=1#a" → "example.com"
+    for sep in ("/", "?", "#"):
+        value = value.split(sep, 1)[0]
+    # Kullanıcı bilgisini at: "user:parola@example.com" → "example.com"
+    value = value.rsplit("@", 1)[-1]
+    if not value:
+        return None
+    host, port = split_target(value.lower())
+    return format_target(host, port)
 
 
 def load_domains_from_file(path):
@@ -357,8 +459,11 @@ def load_domains_from_file(path):
     """
     domains = []
     with open(path, encoding="utf-8") as f:
-        for line in f:
-            domain = normalize_domain(line.split(" #", 1)[0])
+        for lineno, line in enumerate(f, 1):
+            try:
+                domain = normalize_domain(line.split(" #", 1)[0])
+            except ValueError as e:
+                raise ValueError(f"{path}, satır {lineno}: {e}") from None
             if domain:
                 domains.append(domain)
     return domains
@@ -369,15 +474,17 @@ def unique_domains(domains):
     return list(dict.fromkeys(d for d in domains if d))
 
 
-def scan_domain(domain):
-    """Tek bir domain için TLS + header taramasını yapıp sonucu döndürür."""
+def scan_domain(target):
+    """Tek bir hedef ("host" ya da "host:port") için TLS + header taraması."""
+    domain, port = split_target(target)
+
     # 1) TLS kontrolü
-    result = check_tls(domain)
+    result = check_tls(domain, port)
 
     # 2) HTTP header kontrolü (TLS bağlantısı başarılıysa)
     #    Header hatası TLS raporunu gizlememesi için ayrı alanda tutulur.
     if not result["errors"]:
-        header_data = check_headers(domain)
+        header_data = check_headers(domain, port)
         result["headers"]         = header_data["headers"]
         result["header_warnings"] = header_data["warnings"]
         result["final_url"]       = header_data["final_url"]
@@ -427,7 +534,7 @@ def build_summary(results):
 def print_summary(results):
     """Birden fazla domain tarandığında karşılaştırmalı özet tablo."""
     status_colors = {"İYİ": Colors.GREEN, "UYARI": Colors.YELLOW, "HATA": Colors.RED}
-    width = max(len("Domain"), *(len(r["domain"]) for r in results))
+    width = max(len("Domain"), *(len(target_label(r)) for r in results))
 
     print(colored("=" * 60, Colors.CYAN))
     print(colored(f"  Özet — {len(results)} domain", Colors.BOLD))
@@ -439,7 +546,7 @@ def print_summary(results):
         days = r.get("cert_days_left")
         days_txt = str(days) if days is not None else "-"
         missing = len(r.get("header_warnings") or []) if not r["errors"] else "-"
-        print(f"  {r['domain']:<{width}}  {tls:<8} {days_txt:>5}  {missing!s:>5}  "
+        print(f"  {target_label(r):<{width}}  {tls:<8} {days_txt:>5}  {missing!s:>5}  "
               f"{colored(status, status_colors[status])}")
 
     summary = build_summary(results)
@@ -476,7 +583,7 @@ def parse_args(argv=None):
         nargs="+",
         default=[],
         metavar="DOMAIN",
-        help="Taranacak domain(ler) (ör: -d example.com github.com)"
+        help="Taranacak domain(ler); port için host:port (ör: -d example.com github.com:8443)"
     )
     parser.add_argument(
         "--file", "-f",
@@ -511,15 +618,19 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
+    configure_output()
     args = parse_args(argv)
 
-    domains = [normalize_domain(d) for d in args.domain]
-    if args.file:
-        try:
+    try:
+        domains = [normalize_domain(d) for d in args.domain]
+        if args.file:
             domains += load_domains_from_file(args.file)
-        except OSError as e:
-            print(colored(f"  ✗ Domain dosyası okunamadı: {e}", Colors.RED))
-            return 1
+    except OSError as e:
+        print(colored(f"  ✗ Domain dosyası okunamadı: {e}", Colors.RED))
+        return 1
+    except ValueError as e:
+        print(colored(f"  ✗ Geçersiz hedef — {e}", Colors.RED))
+        return 1
     domains = unique_domains(domains)
     if not domains:
         print(colored("  ✗ Taranacak geçerli domain bulunamadı", Colors.RED))
