@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-TLS Audit Tool v0.3.1
+TLS Audit Tool v0.3.2
 Bir veya birden fazla domain için TLS/HTTPS güvenlik denetimi yapar.
 
 Kontroller:
@@ -35,7 +35,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 # ── Renkli terminal çıktısı ──────────────────────────────────────
 # ANSI renk kodları — terminalde renkli tablo yazdırmak için kullanılır.
@@ -166,7 +166,14 @@ def check_tls(domain, port=443):
                 result["cert_days_left"] = days_left
 
     except ssl.SSLCertVerificationError as e:
-        result["errors"].append(f"Sertifika doğrulama hatası: {e}")
+        # e.verify_message kısa ve okunur ("certificate has expired" gibi);
+        # str(e) ise uzun OpenSSL metni. Varsa kısa olanı göster.
+        reason = getattr(e, "verify_message", None) or str(e)
+        result["errors"].append(f"Sertifika doğrulama hatası: {reason}")
+        # v0.3.2: Doğrulama başarısız olsa da sertifikanın tarihlerini oku.
+        # "Süresi dolmuş" ile "kendinden imzalı" çok farklı sorunlar; kullanıcı
+        # hangisi olduğunu ve kaç gün geçtiğini görmeli.
+        _fill_unverified_cert(result, domain, port)
     except socket.timeout:
         result["errors"].append(f"{domain}:{port} bağlantı zaman aşımı (10s)")
     except socket.gaierror:
@@ -177,6 +184,128 @@ def check_tls(domain, port=443):
         result["errors"].append(f"Beklenmeyen hata: {e}")
 
     return result
+
+
+# ── Doğrulanamayan sertifikanın tarihleri (v0.3.2) ───────────────
+# Sertifika doğrulaması kapalıyken (CERT_NONE) ssl.getpeercert() boş dict
+# döndürür; yalnızca getpeercert(binary_form=True) ham DER baytlarını verir.
+# Ek paket (cryptography) gerektirmemek için X.509'un sadece "validity"
+# alanına kadar olan kısmını elle okuyoruz.
+#
+# X.509 yapısı (ASN.1, RFC 5280 §4.1):
+#   Certificate ::= SEQUENCE {
+#     tbsCertificate SEQUENCE {
+#       [0] version          (isteğe bağlı, etiket 0xA0)
+#       serialNumber INTEGER
+#       signature    SEQUENCE
+#       issuer       SEQUENCE
+#       validity     SEQUENCE { notBefore Time, notAfter Time }   ← bize lazım olan
+#       ...
+#
+# DER'de her alan TLV'dir: Tag (1 bayt) + Length + Value.
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _der_read(data, pos):
+    """pos'taki TLV'yi okur → (tag, değerin_başı, değerin_sonu)."""
+    if pos + 2 > len(data):
+        raise ValueError("DER: beklenmeyen veri sonu")
+    tag = data[pos]
+    length = data[pos + 1]
+    pos += 2
+    if length & 0x80:
+        # Uzun biçim: alt 7 bit, uzunluğun kaç bayt olduğunu söyler.
+        n = length & 0x7F
+        if n == 0 or n > 4 or pos + n > len(data):
+            raise ValueError("DER: geçersiz uzunluk")
+        length = int.from_bytes(data[pos:pos + n], "big")
+        pos += n
+    end = pos + length
+    if end > len(data):
+        raise ValueError("DER: uzunluk veriden büyük")
+    return tag, pos, end
+
+
+def _der_time(tag, raw):
+    """UTCTime (0x17, YYMMDDHHMMSSZ) veya GeneralizedTime (0x18, YYYYMMDDHHMMSSZ)."""
+    text = raw.decode("ascii")
+    if tag == 0x17:
+        year = int(text[:2])
+        # RFC 5280: YY >= 50 → 19YY, YY < 50 → 20YY
+        text = ("19" if year >= 50 else "20") + text
+    elif tag != 0x18:
+        raise ValueError(f"DER: tarih bekleniyordu, etiket 0x{tag:02x}")
+    if not text.endswith("Z") or len(text) != 15:
+        raise ValueError(f"DER: desteklenmeyen tarih biçimi {raw!r}")
+    return datetime.strptime(text, "%Y%m%d%H%M%SZ").replace(tzinfo=timezone.utc)
+
+
+def parse_der_validity(der):
+    """DER sertifikadan (not_before, not_after) datetime çifti döndürür."""
+    SEQ = 0x30
+    tag, start, _ = _der_read(der, 0)                 # Certificate
+    if tag != SEQ:
+        raise ValueError("DER: sertifika SEQUENCE değil")
+    tag, pos, tbs_end = _der_read(der, start)         # tbsCertificate
+    if tag != SEQ:
+        raise ValueError("DER: tbsCertificate SEQUENCE değil")
+
+    tag, _, end = _der_read(der, pos)
+    if tag == 0xA0:                                   # [0] version varsa atla
+        pos = end
+    for _ in range(3):                                # serial, signature, issuer
+        _, _, pos = _der_read(der, pos)
+
+    tag, pos, validity_end = _der_read(der, pos)      # validity
+    if tag != SEQ or validity_end > tbs_end:
+        raise ValueError("DER: validity bulunamadı")
+    tag, s, e = _der_read(der, pos)
+    not_before = _der_time(tag, der[s:e])
+    tag, s, e = _der_read(der, e)
+    not_after = _der_time(tag, der[s:e])
+    return not_before, not_after
+
+
+def format_cert_time(dt):
+    """ssl.getpeercert() ile aynı biçim: 'Dec  6 00:00:00 2026 GMT'.
+    %b yerel dile göre değişebildiği için ay adları elle yazılır."""
+    return f"{_MONTHS[dt.month - 1]} {dt.day:2d} {dt:%H:%M:%S} {dt.year} GMT"
+
+
+def days_until(expiry, now=None):
+    """Bitişe kalan tam gün (aşağı yuvarlanır; 0 = 24 saatten az kaldı)."""
+    now = now or datetime.now(timezone.utc)
+    return (expiry - now).days
+
+
+def fetch_unverified_cert_der(domain, port=443, timeout=10):
+    """Doğrulama YAPMADAN bağlanıp sunucunun sertifikasını ham DER olarak alır.
+    Yalnızca tarihleri raporlamak için; bu bağlantı üzerinden veri gönderilmez."""
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((domain, port), timeout=timeout) as sock:
+        with context.wrap_socket(sock, server_hostname=domain) as ssock:
+            return ssock.getpeercert(binary_form=True)
+
+
+def _fill_unverified_cert(result, domain, port):
+    """Doğrulama hatasında sertifika tarihlerini sonuca ekler; başaramazsa sessiz kalır
+    (asıl hata zaten result['errors'] içinde)."""
+    try:
+        der = fetch_unverified_cert_der(domain, port)
+        if not der:
+            return
+        not_before, not_after = parse_der_validity(der)
+    except (OSError, ValueError):
+        return
+    result["certificate"] = {
+        "not_before": format_cert_time(not_before),
+        "not_after": format_cert_time(not_after),
+        "verified": False,
+    }
+    result["cert_days_left"] = days_until(not_after)
 
 
 # ── HTTP Güvenlik Başlıkları ──────────────────────────────────────
@@ -277,6 +406,22 @@ def check_headers(domain, port=443):
 
 
 # ── Terminal Çıktısı (Renkli Tablo) ──────────────────────────────
+def print_days_left(days):
+    """'Kalan Gün' satırı. days None ise hiçbir şey yazmaz."""
+    if days is None:
+        return
+    if days > 30:
+        print(f"    Kalan Gün      : {colored(f'{days} gün', Colors.GREEN)}")
+    elif days > 0:
+        print(f"    Kalan Gün      : {colored(f'{days} gün ⚠ yakında bitiyor!', Colors.YELLOW)}")
+    elif days == 0:
+        # timedelta.days aşağı yuvarlar: 0 = "24 saatten az kaldı", henüz geçerli.
+        # Süresi gerçekten dolmuş sertifikada değer -1 veya daha küçüktür.
+        print(f"    Kalan Gün      : {colored('24 saatten az ⚠ bugün bitiyor!', Colors.RED)}")
+    else:
+        print(f"    Kalan Gün      : {colored(f'SÜRESİ DOLMUŞ ({abs(days)} gün önce)', Colors.RED)}")
+
+
 def print_report(result):
     """Sonuçları terminalde renkli tablo olarak yazdırır."""
     print()
@@ -288,6 +433,12 @@ def print_report(result):
     if result["errors"]:
         for err in result["errors"]:
             print(colored(f"  ✗ {err}", Colors.RED))
+        # v0.3.2: Doğrulama başarısız olsa da tarihler okunabildiyse göster.
+        cert = result.get("certificate") or {}
+        if cert.get("not_after"):
+            print(colored("\n  [ Sertifika (doğrulanamadı) ]", Colors.BOLD))
+            print(f"    Bitiş Tarihi   : {cert['not_after']}")
+            print_days_left(result.get("cert_days_left"))
         print()
         return
 
@@ -321,17 +472,7 @@ def print_report(result):
     print(f"    Veren (Issuer) : {cert.get('issuer', {}).get('organizationName', 'N/A')}")
     print(f"    Bitiş Tarihi   : {cert.get('not_after', 'N/A')}")
 
-    if days is not None:
-        if days > 30:
-            print(f"    Kalan Gün      : {colored(f'{days} gün', Colors.GREEN)}")
-        elif days > 0:
-            print(f"    Kalan Gün      : {colored(f'{days} gün ⚠ yakında bitiyor!', Colors.YELLOW)}")
-        elif days == 0:
-            # timedelta.days aşağı yuvarlar: 0 = "24 saatten az kaldı", henüz geçerli.
-            # Süresi gerçekten dolmuş sertifikada değer -1 veya daha küçüktür.
-            print(f"    Kalan Gün      : {colored('24 saatten az ⚠ bugün bitiyor!', Colors.RED)}")
-        else:
-            print(f"    Kalan Gün      : {colored(f'SÜRESİ DOLMUŞ ({abs(days)} gün önce)', Colors.RED)}")
+    print_days_left(days)
 
     # SAN listesi (Subject Alternative Names)
     san = cert.get("san", [])

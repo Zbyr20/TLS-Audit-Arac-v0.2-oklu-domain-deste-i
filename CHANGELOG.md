@@ -1,5 +1,22 @@
 # Değişiklik Günlüğü
 
+## v0.3.2 — Doğrulanamayan sertifikanın bitiş tarihi
+
+- **Önce:** Süresi dolmuş, kendinden imzalı ya da yanlış ada verilmiş bir sertifikada rapor yalnızca uzun bir OpenSSL satırı gösteriyordu (`[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: ... (_ssl.c:1018)`). Bitiş tarihi ve kalan gün kayboluyordu; özet tabloda Gün sütunu `-` idi.
+- **Şimdi:** Hata kısa haliyle yazılır (`Sertifika doğrulama hatası: certificate has expired`) ve araç **doğrulamasız** ikinci bir bağlantıyla sertifikanın tarihlerini okur:
+
+  ```
+  ✗ Sertifika doğrulama hatası: self-signed certificate
+
+  [ Sertifika (doğrulanamadı) ]
+    Bitiş Tarihi   : Nov 25 17:01:17 2026 GMT
+    Kalan Gün      : SÜRESİ DOLMUŞ (13 gün önce)
+  ```
+
+  JSON'da `certificate.not_before`, `certificate.not_after`, `certificate.verified: false` ve `cert_days_left` dolar. Durum yine **HATA** kalır; ikinci bağlantıda veri gönderilmez.
+- **Ek paket yok:** Doğrulama kapalıyken `getpeercert()` boş döner; ham DER baytlarındaki X.509 `validity` alanı küçük bir ASN.1 okuyucusuyla (`parse_der_validity`) okunur.
+- Testler 55 → 74. İkisi `127.0.0.1` üzerinde gerçek bir TLS sunucusu açar (sertifikayı `cryptography` ile üretir; paket yoksa atlanır).
+
 ## v0.3.1 — Hata düzeltmeleri
 
 - **`host:port` desteği:** `-d example.com:8443` önceden olduğu gibi DNS'e gidip yanıltıcı "DNS çözümlenemedi" hatası veriyordu. Artık port ayrıştırılıyor; TLS ve header taraması o porta yapılıyor. `:443` yazılırsa tekrar sayılmıyor, IPv6 için `[::1]:8443`. Geçersiz port (0, 65536, `abc`) taramadan önce net bir mesajla reddediliyor; dosyada satır numarası gösteriliyor.
